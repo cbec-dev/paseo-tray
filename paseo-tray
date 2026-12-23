@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Tray icon for the Paseo daemon service: shows its status and opens the desktop app."""
+import fcntl
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+HOME = os.path.expanduser("~")
+APP = os.path.join(HOME, "AppImages/paseo.appimage")
+ICON = os.path.join(HOME, "AppImages/.icons/paseo")
+UNIT = "paseo.service"
+HEALTH = "http://127.0.0.1:6767/api/health"
+POLL_MS = 5000
+LAUNCH_GRACE_SECS = 10.0
+APP_LOCK = os.path.join(HOME, ".config/Paseo/SingletonLock")
+FOCUS_SCRIPT = """
+const windows = workspace.stackingOrder.filter(w => w.normalWindow
+    && String(w.resourceClass).toLowerCase() === "paseo");
+const target = windows[windows.length - 1];
+if (target) {
+    target.minimized = false;
+    if (!target.onAllDesktops && target.desktops.length && !target.desktops.includes(workspace.currentDesktop))
+        workspace.currentDesktop = target.desktops[0];
+    workspace.activeWindow = target;
+}
+"""
+
+
+def unit_state():
+    result = subprocess.run(["systemctl", "--user", "is-active", UNIT],
+                            capture_output=True, text=True, timeout=5)
+    return result.stdout.strip()
+
+
+def daemon_running():
+    try:
+        with urllib.request.urlopen(HEALTH, timeout=2) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+def app_running():
+    # The app's lock is a link named "<host>-<pid>"; it can outlive a crash, so check the process.
+    try:
+        pid = os.readlink(APP_LOCK).rsplit("-", 1)[1]
+        with open(f"/proc/{pid}/cmdline", "rb") as cmdline:
+            return b"paseo" in cmdline.read().lower()
+    except (OSError, IndexError):
+        return False
+
+
+def focus_app():
+    """Bring the open Paseo window forward through KWin. Returns False if KWin can't be reached."""
+    def kwin(path, method, *args):
+        return subprocess.run(["qdbus6", "org.kde.KWin", path, method, *args],
+                              capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+
+    name = "paseo-tray-focus"
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".js") as script:
+            script.write(FOCUS_SCRIPT)
+            script.flush()
+            kwin("/Scripting", "org.kde.kwin.Scripting.unloadScript", name)
+            number = kwin("/Scripting", "org.kde.kwin.Scripting.loadScript", script.name, name)
+            kwin(f"/Scripting/Script{number}", "org.kde.kwin.Script.run")
+            kwin("/Scripting", "org.kde.kwin.Scripting.unloadScript", name)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def status_icon(color):
+    # The Paseo logo with a status dot in the bottom-right corner.
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    logo = QPixmap(ICON).scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation)
+    painter.drawPixmap(0, 0, logo)
+    painter.setPen(QPen(QColor(32, 32, 36), 3))
+    painter.setBrush(QColor(color))
+    painter.drawEllipse(40, 40, 22, 22)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class Tray:
+    def __init__(self, app):
+        self._launch_proc = None
+        self._launch_time = 0.0
+        self.icons = {
+            "running": status_icon("#2ecc71"),
+            "starting": status_icon("#f1c40f"),
+            "stopped": status_icon("#e74c3c"),
+        }
+        self.tray = QSystemTrayIcon(self.icons["stopped"], app)
+        self.tray.activated.connect(self.on_click)
+
+        menu = QMenu()
+        self.status_action = QAction("Checking…")
+        self.status_action.setEnabled(False)
+        menu.addAction(self.status_action)
+        menu.addSeparator()
+        menu.addAction("Open Paseo", self.open_app)
+        menu.addSeparator()
+        self.start_action = menu.addAction("Start service", lambda: self.systemctl("start"))
+        self.restart_action = menu.addAction("Restart service", lambda: self.systemctl("restart"))
+        self.stop_action = menu.addAction("Stop service", lambda: self.systemctl("stop"))
+        menu.addAction("View logs", self.view_logs)
+        menu.addSeparator()
+        menu.addAction("Quit tray", app.quit)
+        self.menu = menu
+        self.tray.setContextMenu(menu)
+
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(POLL_MS)
+        self.refresh()
+        self.tray.show()
+
+    def refresh(self):
+        if self._launch_proc is not None and self._launch_proc.poll() is not None:
+            self._launch_proc = None
+        try:
+            state = unit_state()
+        except (OSError, subprocess.SubprocessError):
+            state = "unknown"
+        if daemon_running():
+            key, text = "running", "Paseo is running"
+            if state != "active":
+                text += " (outside the service)"
+        elif state == "active":
+            key, text = "starting", "Paseo service is on but not responding"
+        elif state in ("activating", "reloading", "deactivating"):
+            key, text = "starting", f"Paseo service is {state}"
+        else:
+            key, text = "stopped", "Paseo is stopped"
+        self.tray.setIcon(self.icons[key])
+        self.tray.setToolTip(text)
+        self.status_action.setText(text)
+        active = state == "active"
+        self.start_action.setEnabled(not active)
+        self.restart_action.setEnabled(active)
+        self.stop_action.setEnabled(active)
+
+    def on_click(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.open_app()
+
+    def open_app(self):
+        # Launching the app again would open a second window, so focus the open one instead.
+        if app_running() and focus_app():
+            return
+        # Ignore extra clicks while a launch is still starting up (before SingletonLock exists).
+        if self._launch_proc is not None:
+            if self._launch_proc.poll() is None and (time.monotonic() - self._launch_time) < LAUNCH_GRACE_SECS:
+                return
+            if self._launch_proc.poll() is not None:
+                self._launch_proc = None
+        self._launch_time = time.monotonic()
+        self._launch_proc = subprocess.Popen(
+            [APP, "--class=Paseo"], start_new_session=True,
+            env={**os.environ, "DESKTOPINTEGRATION": "1"},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def systemctl(self, verb):
+        subprocess.Popen(["systemctl", "--user", verb, UNIT], start_new_session=True)
+        QTimer.singleShot(1500, self.refresh)
+
+    def view_logs(self):
+        subprocess.Popen(["konsole", "-e", "journalctl", "--user", "-u", UNIT, "-f", "-n", "200"],
+                         start_new_session=True)
+
+
+def main():
+    # Only one tray at a time: a second launch finds the lock held and exits.
+    lock_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "paseo-tray.lock")
+    lock = open(lock_path, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName("paseo-tray")
+    app.setDesktopFileName("paseo-tray")
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        print("No system tray available", file=sys.stderr)
+        return 1
+    _tray = Tray(app)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

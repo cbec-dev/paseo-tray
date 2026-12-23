@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Paseo Tray
+Comment=Paseo service status and quick open
+Exec=@HOME@/.local/bin/paseo-tray
+Icon=@HOME@/AppImages/.icons/paseo
+X-KDE-autostart-phase=2
+NoDisplay=true
